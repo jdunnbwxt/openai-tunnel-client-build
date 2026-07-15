@@ -1,0 +1,188 @@
+name: Build pinned OpenAI tunnel-client
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPOSITORY: https://github.com/openai/tunnel-client.git
+  SOURCE_COMMIT: 826065b1da0ec3237ded84ba8e21c9601711dacb
+  SHORT_COMMIT: 826065b
+  GO_VERSION: 1.26.2
+  PNPM_VERSION: 11.7.0
+
+jobs:
+  build:
+    name: Verify, test, and build Linux amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Set up exact Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Verify runner prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          git --version
+          go version
+          node --version
+          corepack --version
+          make --version | head -1
+          sha256sum --version | head -1
+          file --version | head -1
+          test "$(go version | awk '{print $3}')" = "go${GO_VERSION}"
+
+      - name: Activate pinned pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
+          pnpm --version
+          test "$(pnpm --version)" = "${PNPM_VERSION}"
+
+      - name: Clone official repository at pinned commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/tunnel-client-build"
+          cd "${RUNNER_TEMP}/tunnel-client-build"
+          git clone "${SOURCE_REPOSITORY}" tunnel-client
+          cd tunnel-client
+          git fetch --force origin "${SOURCE_COMMIT}"
+          git checkout --detach "${SOURCE_COMMIT}"
+          test "$(git rev-parse HEAD)" = "${SOURCE_COMMIT}"
+          test -z "$(git status --short)"
+          printf 'SOURCE_DIR=%s\n' "$PWD" >> "${GITHUB_ENV}"
+
+      - name: Verify RFC 9728 protected-resource fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SOURCE_DIR}"
+          git show --stat --oneline HEAD
+          git show HEAD -- pkg/harpoon/transform.go
+          grep -F 'if jsonKey == "resource"' pkg/harpoon/transform.go
+          grep -F 'hasAllTags(candidate.Tags, []string{"protected-resource-metadata", "resource"})' pkg/harpoon/transform.go
+          grep -F 'require.Equal(t, "https://mcp.example.test", payload["resource"])' pkg/harpoon/transform_test.go
+          grep -F 'require.Equal(t, server.URL+"/mcp", payload["resource"])' pkg/harpoon/server_test.go
+          if grep -F 'require.Equal(t, "harpoon://oauth-prmd-resource-0", payload["resource"])' pkg/harpoon/transform_test.go; then
+            echo "Pinned tests still expect the incorrect Harpoon resource rewrite." >&2
+            exit 1
+          fi
+
+      - name: Download Go dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SOURCE_DIR}"
+          go mod download
+
+      - name: Build admin UI assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SOURCE_DIR}"
+          make admin-ui
+          git status --short | tee "${RUNNER_TEMP}/admin-ui-git-status.txt"
+          git diff --stat | tee "${RUNNER_TEMP}/admin-ui-diff-stat.txt"
+
+      - name: Run targeted Harpoon tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SOURCE_DIR}"
+          go test ./pkg/harpoon -count=1 2>&1 | tee "${RUNNER_TEMP}/harpoon-tests.txt"
+
+      - name: Run full Go test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SOURCE_DIR}"
+          go test ./... -count=1 2>&1 | tee "${RUNNER_TEMP}/full-tests.txt"
+
+      - name: Build Linux amd64 binary with official Makefile
+        shell: bash
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+          GIT_SHA: 826065b1da0ec3237ded84ba8e21c9601711dacb
+        run: |
+          set -euo pipefail
+          cd "${SOURCE_DIR}"
+          make tunnel-client
+          test -f bin/linux_amd64/tunnel-client
+
+      - name: Verify binary and create evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SOURCE_DIR}"
+          BIN="bin/linux_amd64/tunnel-client"
+          ARTIFACT_DIR="${RUNNER_TEMP}/artifacts"
+          ARTIFACT_NAME="tunnel-client-linux-amd64-${SHORT_COMMIT}"
+          mkdir -p "${ARTIFACT_DIR}"
+
+          file "${BIN}" | tee "${ARTIFACT_DIR}/file-output.txt"
+          file "${BIN}" | grep -E 'ELF 64-bit.*x86-64'
+          ls -lh "${BIN}" | tee "${ARTIFACT_DIR}/binary-size.txt"
+
+          set +e
+          "${BIN}" --version > "${ARTIFACT_DIR}/version-dash-dash.txt" 2>&1
+          VERSION_FLAG_RC=$?
+          "${BIN}" version > "${ARTIFACT_DIR}/version-subcommand.txt" 2>&1
+          VERSION_COMMAND_RC=$?
+          set -e
+          {
+            echo "--version exit code: ${VERSION_FLAG_RC}"
+            cat "${ARTIFACT_DIR}/version-dash-dash.txt"
+            echo
+            echo "version exit code: ${VERSION_COMMAND_RC}"
+            cat "${ARTIFACT_DIR}/version-subcommand.txt"
+          } | tee "${ARTIFACT_DIR}/binary-version-output.txt"
+          grep -E '826065b1da0ec3237ded84ba8e21c9601711dacb|826065b' "${ARTIFACT_DIR}/binary-version-output.txt"
+
+          "${BIN}" --help > "${ARTIFACT_DIR}/help.txt"
+          "${BIN}" help quickstart > "${ARTIFACT_DIR}/help-quickstart.txt"
+
+          cp "${BIN}" "${ARTIFACT_DIR}/${ARTIFACT_NAME}"
+          cd "${ARTIFACT_DIR}"
+          sha256sum "${ARTIFACT_NAME}" | tee "${ARTIFACT_NAME}.sha256"
+          printf '%s\n' "${SOURCE_COMMIT}" > source-commit.txt
+          go version > go-version.txt
+          cp "${RUNNER_TEMP}/admin-ui-git-status.txt" .
+          cp "${RUNNER_TEMP}/admin-ui-diff-stat.txt" .
+          cp "${RUNNER_TEMP}/harpoon-tests.txt" .
+          cp "${RUNNER_TEMP}/full-tests.txt" .
+
+          BINARY_SHA256="$(sha256sum "${ARTIFACT_NAME}" | awk '{print $1}')"
+          BUILD_TIMESTAMP="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          cat > build-manifest.txt <<EOF
+          Repository: ${SOURCE_REPOSITORY}
+          Commit: ${SOURCE_COMMIT}
+          Target OS: linux
+          Target architecture: amd64
+          CGO: disabled
+          Build command: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GIT_SHA=${SOURCE_COMMIT} make tunnel-client
+          Test commands: go test ./pkg/harpoon -count=1; go test ./... -count=1
+          Binary version output: see binary-version-output.txt
+          Binary SHA-256: ${BINARY_SHA256}
+          Build timestamp in UTC: ${BUILD_TIMESTAMP}
+          Build machine/runner type: GitHub-hosted ubuntu-24.04
+          EOF
+
+      - name: Upload binary and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-client-linux-amd64-826065b
+          path: ${{ runner.temp }}/artifacts/
+          if-no-files-found: error
+          retention-days: 30
